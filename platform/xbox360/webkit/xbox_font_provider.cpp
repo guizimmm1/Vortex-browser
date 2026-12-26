@@ -48,7 +48,7 @@ FT_Library g_ftLibrary = nullptr;
 FT_Face g_defaultFtFace = nullptr;
 cairo_font_face_t* g_defaultCairoFace = nullptr;
 XboxSystemFont g_sysFonts[kMaxSystemFonts] = { };
-unsigned g_customFontsLoaded = 0;
+std::atomic<unsigned> g_customFontsLoaded { 0 };
 std::atomic<unsigned> g_customFontsAlive { 0 };
 int g_customFontDiag = 0;
 cairo_user_data_key_t kXboxCustomFontKey;
@@ -231,7 +231,7 @@ cairo_scaled_font_t* createScaledFontForFace(cairo_font_face_t* face, float size
 
 extern "C" unsigned xc_xbox_custom_font_count(void)
 {
-    return g_customFontsLoaded;
+    return g_customFontsLoaded.load(std::memory_order_relaxed);
 }
 
 extern "C" unsigned xc_xbox_custom_font_live_count(void)
@@ -587,7 +587,7 @@ RefPtr<FontCustomPlatformData> FontCustomPlatformData::create(SharedBuffer& buff
     }
     blob->counted = true;
     g_customFontsAlive.fetch_add(1, std::memory_order_relaxed);
-    ++g_customFontsLoaded;
+    g_customFontsLoaded.fetch_add(1, std::memory_order_relaxed);
     g_customFontDiag = 99;
     return custom;
 }

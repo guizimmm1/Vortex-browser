@@ -221,33 +221,69 @@ public:
 
 private:
     WebCore::LocalFrame& m_localFrame;
-    static void maybeQueueNavigation(const WebCore::ResourceRequest& request)
+    static void appendFormComponent(std::string& out, const String& name, const String& value)
+    {
+        CString n = name.utf8();
+        CString v = value.utf8();
+        auto appendEncoded = [&out](const char* s) {
+            if (!s) return;
+            for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+                if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.' || *p == '*') {
+                    out.push_back(static_cast<char>(*p));
+                } else if (*p == ' ') {
+                    out.push_back('+');
+                } else {
+                    static const char hex[] = "0123456789ABCDEF";
+                    out.push_back('%');
+                    out.push_back(hex[*p >> 4]);
+                    out.push_back(hex[*p & 15]);
+                }
+            }
+        };
+        appendEncoded(n.data());
+        out.push_back('=');
+        appendEncoded(v.data());
+    }
+
+    static void maybeQueueNavigation(const WebCore::ResourceRequest& request, WebCore::FormState* formState = nullptr)
     {
         if (!request.url().protocolIsInHTTPFamily())
             return;
         CString urlU8 = request.url().string().utf8();
         if (!urlU8.data() || !urlU8.data()[0])
             return;
-        /* Guard against rapid identical self-redirect loops (e.g. broken JS challenge) */
-        unsigned now = xc_xnet_now_ms();
-        if (std::strcmp(g_last_redir_url, urlU8.data()) == 0 && (now - g_last_redir_ms) < 4000u) {
-            if (++g_last_redir_count > 3)
-                return;
-        } else {
-            ::_snprintf(g_last_redir_url, sizeof(g_last_redir_url) - 1, "%s", urlU8.data());
-            g_last_redir_url[sizeof(g_last_redir_url) - 1] = 0;
-            g_last_redir_count = 1;
-        }
-        g_last_redir_ms = now;
-
         CString methU8 = request.httpMethod().isEmpty() ? CString("GET") : request.httpMethod().utf8();
+        bool isGetOrHead = !methU8.data() || _stricmp(methU8.data(), "GET") == 0 || _stricmp(methU8.data(), "HEAD") == 0;
+        /* Guard against rapid identical GET self-redirect loops only. Repeated POSTs to the
+         * same URL (login/captcha retries) must never be dropped by this guard. */
+        if (isGetOrHead) {
+            unsigned now = xc_xnet_now_ms();
+            if (std::strcmp(g_last_redir_url, urlU8.data()) == 0 && (now - g_last_redir_ms) < 4000u) {
+                if (++g_last_redir_count > 3)
+                    return;
+            } else {
+                ::_snprintf(g_last_redir_url, sizeof(g_last_redir_url) - 1, "%s", urlU8.data());
+                g_last_redir_url[sizeof(g_last_redir_url) - 1] = 0;
+                g_last_redir_count = 1;
+            }
+            g_last_redir_ms = now;
+        }
+
         std::string bodyStr;
         if (RefPtr formBody = request.httpBody()) {
             auto flat = formBody->flatten();
             if (!flat.isEmpty())
                 bodyStr.assign(reinterpret_cast<const char*>(flat.span().data()), flat.size());
+        } else if (formState && !isGetOrHead) {
+            /* Some form submissions carry their fields only in FormState, not in httpBody. */
+            const auto& fields = formState->textFieldValues();
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (i) bodyStr.push_back('&');
+                appendFormComponent(bodyStr, fields[i].first, fields[i].second);
+            }
         }
-        xc_queue_form_navigation(methU8.data(), urlU8.data(), bodyStr.c_str());
+        CString contentTypeU8 = request.httpHeaderField("Content-Type"_s).utf8();
+        xc_queue_form_navigation_with_type(methU8.data(), urlU8.data(), bodyStr.c_str(), contentTypeU8.data());
     }
 
     Ref<WebCore::DocumentLoader> createDocumentLoader(WebCore::ResourceRequest&& req, WebCore::SubstituteData&& sub, WebCore::ResourceRequest&& orig) final
@@ -299,12 +335,12 @@ private:
     {
         completionHandler(m_localFrame.isMainFrame() ? WebCore::PolicyAction::Ignore : WebCore::PolicyAction::Use);
     }
-    void NODELETE dispatchDecidePolicyForNewWindowAction(const WebCore::NavigationAction&, const WebCore::ResourceRequest& request, WebCore::FormState*, const String&, std::optional<WebCore::HitTestResult>&&, WebCore::FramePolicyFunction&& completionHandler) final
+    void NODELETE dispatchDecidePolicyForNewWindowAction(const WebCore::NavigationAction&, const WebCore::ResourceRequest& request, WebCore::FormState* formState, const String&, std::optional<WebCore::HitTestResult>&&, WebCore::FramePolicyFunction&& completionHandler) final
     {
-        maybeQueueNavigation(request);
+        maybeQueueNavigation(request, formState);
         completionHandler(WebCore::PolicyAction::Ignore);
     }
-    void NODELETE dispatchDecidePolicyForNavigationAction(const WebCore::NavigationAction&, const WebCore::ResourceRequest& request, const WebCore::ResourceResponse&, WebCore::FormState*, const String&, std::optional<WebCore::NavigationIdentifier>, std::optional<WebCore::HitTestResult>&&, bool, WebCore::NavigationUpgradeToHTTPSBehavior, WebCore::SandboxFlags, WebCore::PolicyDecisionMode, WebCore::FramePolicyFunction&& completionHandler) final
+    void NODELETE dispatchDecidePolicyForNavigationAction(const WebCore::NavigationAction&, const WebCore::ResourceRequest& request, const WebCore::ResourceResponse&, WebCore::FormState* formState, const String&, std::optional<WebCore::NavigationIdentifier>, std::optional<WebCore::HitTestResult>&&, bool, WebCore::NavigationUpgradeToHTTPSBehavior, WebCore::SandboxFlags, WebCore::PolicyDecisionMode, WebCore::FramePolicyFunction&& completionHandler) final
     {
         if (!m_localFrame.isMainFrame()) {
             if (request.url().protocolIsInHTTPFamily()) {
@@ -317,7 +353,7 @@ private:
             completionHandler(WebCore::PolicyAction::Use);
             return;
         }
-        maybeQueueNavigation(request);
+        maybeQueueNavigation(request, formState);
         completionHandler(WebCore::PolicyAction::Ignore);
     }
     void NODELETE updateSandboxFlags(WebCore::SandboxFlags) final { }
@@ -468,7 +504,8 @@ static bool g_has_valid_vp_buffer = false;
 static bool g_pending_form_nav = false;
 static char g_pending_form_method[16] = { 0 };
 static char g_pending_form_url[2048] = { 0 };
-static char g_pending_form_body[4096] = { 0 };
+static char g_pending_form_body[16384] = { 0 };
+static char g_pending_form_content_type[128] = { 0 };
 static unsigned g_nav_generation = 0;
 static unsigned g_pending_form_generation = 0;
 static bool g_page_rebuilding = false;
@@ -492,6 +529,7 @@ static void clear_pending_form_navigation()
     g_pending_form_method[0] = 0;
     g_pending_form_url[0] = 0;
     g_pending_form_body[0] = 0;
+    g_pending_form_content_type[0] = 0;
 }
 
 extern "C" unsigned xc_browser_engine_nav_generation(void)
@@ -499,7 +537,7 @@ extern "C" unsigned xc_browser_engine_nav_generation(void)
     return g_nav_generation;
 }
 
-extern "C" void xc_queue_form_navigation_for_generation(const char* method, const char* url, const char* body, unsigned generation)
+static void queue_form_navigation_impl(const char* method, const char* url, const char* body, const char* content_type, unsigned generation)
 {
     if (!url || !*url || g_nav_cancel || g_page_rebuilding)
         return;
@@ -515,8 +553,16 @@ extern "C" void xc_queue_form_navigation_for_generation(const char* method, cons
     g_pending_form_method[sizeof(g_pending_form_method) - 1] = 0;
     ::_snprintf(g_pending_form_url, sizeof(g_pending_form_url) - 1, "%s", url);
     g_pending_form_url[sizeof(g_pending_form_url) - 1] = 0;
-    ::_snprintf(g_pending_form_body, sizeof(g_pending_form_body) - 1, "%s", body ? body : "");
+    const char* bodyText = body ? body : "";
+    if (std::strlen(bodyText) >= sizeof(g_pending_form_body)) {
+        ++g_form_nav_skipped_count;
+        xc_diag_log("FORM_NAV_REJECTED body_too_large\r\n");
+        return;
+    }
+    ::_snprintf(g_pending_form_body, sizeof(g_pending_form_body) - 1, "%s", bodyText);
     g_pending_form_body[sizeof(g_pending_form_body) - 1] = 0;
+    ::_snprintf(g_pending_form_content_type, sizeof(g_pending_form_content_type) - 1, "%s", content_type ? content_type : "");
+    g_pending_form_content_type[sizeof(g_pending_form_content_type) - 1] = 0;
     g_pending_form_generation = generation;
     g_pending_form_nav = true;
     char m[256];
@@ -526,9 +572,19 @@ extern "C" void xc_queue_form_navigation_for_generation(const char* method, cons
     xc_diag_log(m);
 }
 
+extern "C" void xc_queue_form_navigation_for_generation(const char* method, const char* url, const char* body, unsigned generation)
+{
+    queue_form_navigation_impl(method, url, body, nullptr, generation);
+}
+
+extern "C" void xc_queue_form_navigation_with_type(const char* method, const char* url, const char* body, const char* content_type)
+{
+    queue_form_navigation_impl(method, url, body, content_type, g_nav_generation);
+}
+
 extern "C" void xc_queue_form_navigation(const char* method, const char* url, const char* body)
 {
-    xc_queue_form_navigation_for_generation(method, url, body, g_nav_generation);
+    queue_form_navigation_impl(method, url, body, nullptr, g_nav_generation);
 }
 
 extern "C" void xc_set_diag_logger(xc_webcore_log_fn fn)
@@ -2686,10 +2742,11 @@ extern "C" int xc_browser_engine_tick(void)
     }
     if (g_pending_form_nav && g_page && !g_page_rebuilding) {
         const unsigned pendingGeneration = g_pending_form_generation;
-        char method[16], url[2048], body[4096];
+        char method[16], url[2048], body[16384], contentType[128];
         std::memcpy(method, g_pending_form_method, sizeof(method));
         std::memcpy(url, g_pending_form_url, sizeof(url));
         std::memcpy(body, g_pending_form_body, sizeof(body));
+        std::memcpy(contentType, g_pending_form_content_type, sizeof(contentType));
         clear_pending_form_navigation();
         if (g_nav_cancel || pendingGeneration != g_nav_generation) {
             ++g_form_nav_skipped_count;
@@ -2707,11 +2764,13 @@ extern "C" int xc_browser_engine_tick(void)
         const char* curUrl = (g_shields_state && g_shields_state->tab_count > 0)
             ? g_shields_state->tabs[g_shields_state->active_tab].url : "";
         bool hasHttpRef = curUrl && (std::strncmp(curUrl, "https://", 8) == 0 || std::strncmp(curUrl, "http://", 7) == 0);
+        const char* postContentType = (contentType[0] && _stricmp(contentType, "application/x-www-form-urlencoded") != 0 && contentType[0] != '\0')
+            ? contentType : "application/x-www-form-urlencoded";
         if (isPost && hasHttpRef) {
             ::_snprintf(extraHdrs, sizeof(extraHdrs) - 1,
-                "Content-Type: application/x-www-form-urlencoded\r\nReferer: %.900s\r\n", curUrl);
+                "Content-Type: %s\r\nReferer: %.900s\r\n", postContentType, curUrl);
         } else if (isPost) {
-            ::_snprintf(extraHdrs, sizeof(extraHdrs) - 1, "Content-Type: application/x-www-form-urlencoded\r\n");
+            ::_snprintf(extraHdrs, sizeof(extraHdrs) - 1, "Content-Type: %s\r\n", postContentType);
         } else if (hasHttpRef) {
             ::_snprintf(extraHdrs, sizeof(extraHdrs) - 1, "Referer: %.900s\r\n", curUrl);
         }

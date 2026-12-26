@@ -20,6 +20,7 @@ void xc_browser_engine_set_early_paint_cb(xc_early_paint_fn fn);
 /* Queue a JS <form> GET/POST submission or location redirect to execute on next engine tick */
 void xc_queue_form_navigation(const char* method, const char* url, const char* body);
 void xc_queue_form_navigation_for_generation(const char* method, const char* url, const char* body, unsigned generation);
+void xc_queue_form_navigation_with_type(const char* method, const char* url, const char* body, const char* content_type);
 unsigned xc_browser_engine_nav_generation(void);
 
 /* Initialize WebCore single-Page browser engine (ICU, FreeType/Cairo, JSC, Page) */
