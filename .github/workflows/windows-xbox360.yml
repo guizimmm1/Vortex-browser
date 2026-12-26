@@ -1,0 +1,198 @@
+name: Windows Xbox 360 toolchain and dependency check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-xbox360.yml'
+      - 'tools/build/**'
+      - 'patches/**'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-xbox360.yml'
+      - 'tools/build/**'
+      - 'patches/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-toolchain-and-deps:
+    name: Verify OpenXeChain toolchain and fetch open-source dependencies
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download and verify OpenXeChain LLVM 20 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'OpenXeChain-LLVM20-Xbox360-Toolchain.zip'
+          $url = 'https://github.com/devx360/VelaBrowser/releases/download/v1.0-archive/' + $zip
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $expected = '42ff3a7dbf91c239a2643a190730b85a919ba9cc8070453ca88c3f5b2c51a451'
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Toolchain SHA256 mismatch: $actual" }
+          Expand-Archive -Path $zip -DestinationPath . -Force
+          Remove-Item -LiteralPath $zip
+
+      - name: Verify clang.exe and PPC32 big-endian Xbox target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'toolchain\build-msvc-clean\bin'
+          $clang = Join-Path $bin 'clang.exe'
+          & $clang --version
+          if ($LASTEXITCODE -ne 0) { throw 'clang.exe --version failed' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Set-Content -Path out\ci_target_probe.cpp -Value 'extern "C" int xc_ci_probe(int value) { return value + 1; }'
+          & $clang '--config=tools/build/xbox360-clang.cfg' -std=c++14 -O2 -nostdinc -c out\ci_target_probe.cpp -o out\ci_target_probe.obj
+          if ($LASTEXITCODE -ne 0) { throw 'PPC32BE target compile failed' }
+          $headers = (& (Join-Path $bin 'llvm-readobj.exe') --file-headers out\ci_target_probe.obj) -join "`n"
+          if ($headers -notmatch 'POWERPC|PPC') { throw 'Compiled object is not a PowerPC object' }
+          Write-Output 'PPC32BE target probe compiled.'
+
+      - name: Fetch open-source dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = @(
+            'fetch-boringssl.py',
+            'fetch-libcxx.py',
+            'fetch-libcxxabi20.py',
+            'fetch-icu74.py',
+            'fetch-icu74-data.py',
+            'fetch-musl-math.py',
+            'fetch-graphics-deps.py',
+            'fetch-extra-deps.py',
+            'stage-libcxx20-xbox.py',
+            'fetch-wpe.py',
+            'stage-webkit-platform.py'
+          )
+          foreach ($script in $scripts) {
+            python "tools/build/$script"
+            if ($LASTEXITCODE -ne 0) { throw "$script failed" }
+          }
+
+      - name: Record XEDK limitation
+        shell: pwsh
+        run: |
+          Write-Output 'Open-source dependencies are prepared. The full build needs the proprietary Xbox 360 SDK (XEDK), which is not installed on GitHub-hosted runners and is not redistributable. Use the gated self-hosted job with a licensed XEDK.'
+
+  build-with-xedk:
+    name: Build shell with licensed XEDK on self-hosted Windows runner
+    needs: verify-toolchain-and-deps
+    if: ${{ vars.XC_ENABLE_XEDK_BUILD == 'true' }}
+    runs-on: [self-hosted, windows, xedk]
+    env:
+      XEDK: ${{ vars.XEDK_PATH || 'C:\Program Files (x86)\Microsoft Xbox 360 SDK' }}
+      XC_HOST_VC: ${{ vars.XC_HOST_VC || 'C:\Program Files (x86)\Microsoft Visual Studio\2019\Professional\VC\Tools\MSVC\14.29.30133' }}
+      XC_HOST_SDK: ${{ vars.XC_HOST_SDK || format('{0}/toolchain/host-sdk', github.workspace) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check licensed XEDK installation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $xedk = $env:XEDK
+          foreach ($tool in @('cl.exe', 'link.exe', 'imagexex.exe', 'dumpbin.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $xedk "bin\win32\$tool"))) {
+              throw "Licensed XEDK tool missing: $xedk\bin\win32\$tool. Install a licensed Xbox 360 SDK on this self-hosted runner."
+            }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $xedk 'include\xbox'))) {
+            throw "Licensed XEDK headers missing: $xedk\include\xbox"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:XC_HOST_VC 'bin\Hostx64\x64\cl.exe'))) {
+            throw "Host MSVC cl.exe missing: $env:XC_HOST_VC\bin\Hostx64\x64\cl.exe. Set repository variable XC_HOST_VC."
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:XC_HOST_SDK 'microsoft.windows.sdk.cpp.10.0.22621.3233\c'))) {
+            throw "Host SDK missing under $env:XC_HOST_SDK. Set repository variable XC_HOST_SDK."
+          }
+          foreach ($tool in @('perl', 'ruby', 'gperf')) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+              throw "Required WebCore generator tool missing from PATH: $tool"
+            }
+          }
+          Write-Output "Using XEDK: $xedk"
+          Write-Output "Using host VC: $env:XC_HOST_VC"
+          Write-Output "Using host SDK: $env:XC_HOST_SDK"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download and verify OpenXeChain LLVM 20 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'OpenXeChain-LLVM20-Xbox360-Toolchain.zip'
+          $url = 'https://github.com/devx360/VelaBrowser/releases/download/v1.0-archive/' + $zip
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $expected = '42ff3a7dbf91c239a2643a190730b85a919ba9cc8070453ca88c3f5b2c51a451'
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Toolchain SHA256 mismatch: $actual" }
+          Expand-Archive -Path $zip -DestinationPath . -Force
+          Remove-Item -LiteralPath $zip
+
+      - name: Fetch open-source dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @('fetch-boringssl.py', 'fetch-libcxx.py', 'fetch-libcxxabi20.py', 'fetch-icu74.py', 'fetch-icu74-data.py', 'fetch-musl-math.py', 'fetch-graphics-deps.py', 'fetch-extra-deps.py', 'stage-libcxx20-xbox.py', 'fetch-wpe.py', 'stage-webkit-platform.py')) {
+            python "tools/build/$script"
+            if ($LASTEXITCODE -ne 0) { throw "$script failed" }
+          }
+
+      - name: Build shell, libraries, WebCore and XEX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $steps = @(
+            @('build.py', '--jobs', '2'),
+            @('build-boringssl-lib.py'),
+            @('build-nghttp2.py'),
+            @('build-libcurl.py'),
+            @('build-http3.py'),
+            @('build.py', '--jsc-evaluation-device', '--jobs', '2'),
+            @('link-webcore-dom-jsc.py'),
+            @('build-graphics-stack.py'),
+            @('build-harfbuzz-and-pal.py'),
+            @('build-libwebp.py'),
+            @('build-libxml2.py'),
+            @('build-woff2.py'),
+            @('build-wasm3.py'),
+            @('build-openh264.py'),
+            @('build-libvpx.py'),
+            @('build-dav1d.py'),
+            @('build-audio-codecs.py'),
+            @('build-ffmpeg-demux.py'),
+            @('build-media.py'),
+            @('build-usrsctp.py'),
+            @('build-libsrtp.py'),
+            @('prepare-webcore-codegen.py'),
+            @('prepare-webcore-bindings.py'),
+            @('build-webcore.py', '--jobs', '2'),
+            @('repack-webcore-libs.py'),
+            @('link-webcore-browser.py'),
+            @('audit-ppc32be-binary.py')
+          )
+          foreach ($step in $steps) {
+            $script = $step[0]
+            $arguments = @($step | Select-Object -Skip 1)
+            python "tools/build/$script" @arguments
+            if ($LASTEXITCODE -ne 0) { throw "$script failed" }
+          }
+
+      - name: Upload VelaBrowser.xex
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VelaBrowser-xex
+          path: out/webcore-browser/VelaBrowser.xex
+          if-no-files-found: error
