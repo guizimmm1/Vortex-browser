@@ -7,7 +7,12 @@
 #ifndef VORTEX_XBOX_SDK_STRING_H
 #define VORTEX_XBOX_SDK_STRING_H
 
-#include <stddef.h>
+/* size_t from the compiler builtin: this header is used with -nostdinc, where
+ * <stddef.h> may not be on the include path. The _SIZE_T guard matches clang. */
+#if !defined(_SIZE_T) && !defined(_SIZE_T_DEFINED) && !defined(__size_t_defined)
+#define _SIZE_T
+typedef __SIZE_TYPE__ size_t;
+#endif
 
 #ifdef __cplusplus
 extern "C" {
