@@ -100,6 +100,77 @@ jobs:
             Write-Output 'ABI NOTE: OpenXeChain emitted an ELF PPC32BE object; target/ABI flags were accepted.'
           }
 
+      - name: Compile real Vortex runtime modules with OpenXeChain Xbox ABI profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'toolchain\build-msvc-clean\bin'
+          $clang = Join-Path $bin 'clang.exe'
+          $readobj = Join-Path $bin 'llvm-readobj.exe'
+          $objdump = Join-Path $bin 'llvm-objdump.exe'
+          $out = 'out\xex2-proto\modules'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $modules = @(
+            @('process_api', 'platform/xbox360/runtime/process_api.cpp'),
+            @('vm_api', 'platform/xbox360/runtime/vm_api.cpp'),
+            @('atomic8', 'platform/xbox360/runtime/atomic8.cpp')
+          )
+          foreach ($m in $modules) {
+            $name = $m[0]
+            $src = $m[1]
+            $obj = Join-Path $out "$name.obj"
+            & $clang '--config=tools/xex2-proto/xbox360-ppc32be.cfg' -std=c++14 -O2 `
+              -nostdinc -isystem toolchain\build-msvc-clean\lib\clang\20\include `
+              -I toolchain\vortex-xbox-sdk\include `
+              -fms-extensions -fshort-wchar -ffreestanding -fno-exceptions -fno-rtti `
+              -c $src -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "OpenXeChain compile failed: $src" }
+            if (-not (Test-Path -LiteralPath $obj) -or (Get-Item $obj).Length -eq 0) { throw "Empty object: $obj" }
+            $readout = (& $readobj --file-headers --sections --symbols --relocations $obj) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "llvm-readobj failed on $obj" }
+            Set-Content -Path (Join-Path $out "$name.readobj.coff.txt") -Value $readout
+            $disasm = (& $objdump -dr $obj) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "llvm-objdump failed on $obj" }
+            Set-Content -Path (Join-Path $out "$name.disasm.txt") -Value $disasm
+            if ($readout -notmatch 'Format: COFF') { throw "$obj is not COFF" }
+            if ($readout -notmatch '(?i)powerpc') { throw "$obj is not PowerPC" }
+            Write-Output "Compiled $src -> $obj"
+          }
+
+      - name: Convert Xenon COFF objects to ELF with OXDK coff2elf
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oxdkSha = '391a4196c40508c3825ee25c783490906d20cd85'
+          $tools = 'out\xex2-proto\oxdk-coff2elf'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          $files = @(
+            @('coff2elf.py', 'xbox360/tools/coff2elf/coff2elf.py', '38de5db72232a8b02e8a7a114427c7fa6090bcf5d29b8db7ec9a360441aabd6e'),
+            @('coffdump.py', 'xbox360/tools/xexutil/coffdump.py', '4a247d2f1edb80689b9583a061136d2df86663be03ee38567602b156e16b499a')
+          )
+          foreach ($f in $files) {
+            $dest = Join-Path $tools $f[0]
+            $url = "https://raw.githubusercontent.com/MrMilenko/OXDK/$oxdkSha/$($f[1])"
+            Invoke-WebRequest -Uri $url -OutFile $dest
+            $actual = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $f[2]) { throw "OXDK file SHA256 mismatch: $($f[0]) $actual" }
+            Write-Output "OXDK $($f[0]) $actual"
+          }
+          $readobj = 'toolchain\build-msvc-clean\bin\llvm-readobj.exe'
+          $mods = 'out\xex2-proto\modules'
+          foreach ($name in @('process_api', 'vm_api', 'atomic8')) {
+            $coff = Join-Path $mods "$name.obj"
+            $elf = Join-Path $mods "$name.elf"
+            python (Join-Path $tools 'coff2elf.py') $coff -o $elf
+            if ($LASTEXITCODE -ne 0) { throw "coff2elf failed on $coff" }
+            $er = (& $readobj --file-headers --sections --symbols --relocations $elf) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "llvm-readobj failed on $elf" }
+            Set-Content -Path (Join-Path $mods "$name.readobj.elf.txt") -Value $er
+            if ($er -notmatch '(?i)powerpc') { throw "$elf is not PowerPC" }
+            Write-Output "Converted $coff -> $elf"
+          }
+          Write-Output 'LINK SKIPPED: these modules reference XDK imports and CRT functions (VirtualAlloc, GetThreadTimes, Interlocked*, strlen, memcpy, abort, ...). This job has no XDK import libraries or open ordinal table, so the external symbols are not resolved. Linking would mix unresolved symbols and is not attempted.'
+
       - name: Check linker availability for Xbox ABI object and ELF-to-XEX2 chain
         shell: pwsh
         run: |
