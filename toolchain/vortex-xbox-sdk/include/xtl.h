@@ -17,6 +17,7 @@
 /* Pull the target CRT headers (licensed XDK string.h/stdlib.h) when present.
  * The compile probe without a CRT still parses this header. */
 #include "xconfig.h"
+#include "ppcintrinsics.h"
 
 #if defined(__has_include)
 #  if __has_include(<string.h>)
@@ -275,6 +276,10 @@ LONG VX_DECLSPEC_IMPORT VX_STDCALL InterlockedExchangeAdd(volatile LONG *, LONG)
 LONG VX_DECLSPEC_IMPORT VX_STDCALL InterlockedCompareExchange(volatile LONG *, LONG, LONG);
 long long VX_DECLSPEC_IMPORT VX_STDCALL InterlockedExchange64(volatile long long *, long long);
 long long VX_DECLSPEC_IMPORT VX_STDCALL InterlockedCompareExchange64(volatile long long *, long long, long long);
+long long VX_DECLSPEC_IMPORT VX_STDCALL InterlockedExchangeAdd64(volatile long long *, long long);
+long long VX_DECLSPEC_IMPORT VX_STDCALL InterlockedAnd64(volatile long long *, long long);
+long long VX_DECLSPEC_IMPORT VX_STDCALL InterlockedOr64(volatile long long *, long long);
+long long VX_DECLSPEC_IMPORT VX_STDCALL InterlockedXor64(volatile long long *, long long);
 PVOID VX_DECLSPEC_IMPORT VX_STDCALL InterlockedCompareExchangePointer(PVOID volatile *, PVOID, PVOID);
 PVOID VX_DECLSPEC_IMPORT VX_STDCALL InterlockedExchangePointer(PVOID volatile *, PVOID);
 BOOL VX_DECLSPEC_IMPORT VX_STDCALL XSetThreadProcessor(HANDLE, DWORD);
