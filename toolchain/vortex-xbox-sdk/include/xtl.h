@@ -72,7 +72,7 @@ typedef unsigned long SIZE_T;
 typedef unsigned long ULONG_PTR;
 typedef unsigned long DWORD_PTR;
 typedef unsigned long uintptr_t;
-typedef unsigned long MAXULONG_PTR;
+#define MAXULONG_PTR ((ULONG_PTR)-1) /* XPhysicalAlloc: any physical address */
 
 #ifndef TRUE
 #define TRUE 1
