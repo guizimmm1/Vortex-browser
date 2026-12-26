@@ -70,6 +70,73 @@ jobs:
           python toolchain/vortex-xbox-sdk/tools/verify_ppc32be.py out\bridge_probe.obj
           if ($LASTEXITCODE -ne 0) { throw 'verify_ppc32be.py rejected bridge probe object' }
 
+      - name: Compile real Vortex module with OpenXeChain Xbox ABI profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'toolchain\build-msvc-clean\bin'
+          $clang = Join-Path $bin 'clang.exe'
+          $readobj = Join-Path $bin 'llvm-readobj.exe'
+          $objdump = Join-Path $bin 'llvm-objdump.exe'
+          New-Item -ItemType Directory -Force out\xex2-proto | Out-Null
+          $obj = 'out\xex2-proto\math_ppc.obj'
+          & $clang '--config=tools/xex2-proto/xbox360-ppc32be.cfg' -std=c++14 -O2 `
+            -nostdinc -isystem toolchain\build-msvc-clean\lib\clang\20\include `
+            -ffreestanding -c platform/xbox360/runtime/math_ppc.cpp -o $obj
+          if ($LASTEXITCODE -ne 0) { throw 'OpenXeChain compile of math_ppc.cpp failed' }
+          if (-not (Test-Path -LiteralPath $obj) -or (Get-Item $obj).Length -eq 0) { throw 'Empty math_ppc object' }
+          $readout = (& $readobj --file-headers --sections --symbols --relocations $obj) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw 'llvm-readobj failed on math_ppc.obj' }
+          Set-Content -Path out\xex2-proto\math_ppc.readobj.txt -Value $readout
+          $disasm = (& $objdump -d $obj) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw 'llvm-objdump failed on math_ppc.obj' }
+          Set-Content -Path out\xex2-proto\math_ppc.disasm.txt -Value $disasm
+          Write-Output $readout
+          if ($readout -notmatch 'fma' -or $readout -notmatch 'lrint') { throw 'math_ppc symbols fma/lrint not found' }
+          if ($readout -notmatch '(?i)powerpc|ppc') { throw 'math_ppc object is not PowerPC' }
+          if ($readout -match 'Format: COFF') {
+            Write-Output 'ABI NOTE: OpenXeChain emitted a COFF PPC32BE object; target/ABI flags were accepted.'
+          } elseif ($readout -match 'Format: ELF') {
+            Write-Output 'ABI NOTE: OpenXeChain emitted an ELF PPC32BE object; target/ABI flags were accepted.'
+          }
+
+      - name: Check linker availability for Xbox ABI object and ELF-to-XEX2 chain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            'toolchain\build-msvc-clean\bin\ld.lld.exe',
+            'toolchain\build-msvc-clean\bin\lld-link.exe',
+            'toolchain\build-msvc-clean\bin\link.exe',
+            'C:\Program Files\LLVM\bin\ld.lld.exe',
+            'C:\Program Files\LLVM\bin\lld-link.exe'
+          )
+          $found = @()
+          foreach ($candidate in $candidates) {
+            if (Test-Path -LiteralPath $candidate) { $found += $candidate }
+          }
+          $readout = Get-Content -Raw out\xex2-proto\math_ppc.readobj.txt
+          if ($readout -match 'Format: COFF') {
+            Write-Output 'BLOCKER: math_ppc.obj is COFF. ld.lld (ELF linker) cannot link COFF; the Xbox link.exe/lld-link produces PE, not the ELF expected by elf2xex.py.'
+            if ($found.Count -eq 0) {
+              Write-Output 'BLOCKER: no linker found in OpenXeChain bin or standard LLVM paths.'
+            } else {
+              Write-Output ('Linkers found (not able to produce ELF from this COFF object): ' + ($found -join ', '))
+            }
+          } elseif ($found -match 'ld\.lld\.exe') {
+            Write-Output ('Candidate ELF linker: ' + ($found -join ', '))
+          } else {
+            Write-Output 'BLOCKER: no ld.lld.exe found; cannot link ELF PPC32BE object to the ELF expected by elf2xex.py.'
+          }
+
+      - name: Upload XEX2 prototype object and inspection logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xex2-proto-object
+          path: out/xex2-proto/
+          if-no-files-found: warn
+
       - name: Fetch open-source dependencies
         shell: pwsh
         run: |
