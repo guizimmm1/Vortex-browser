@@ -56,6 +56,20 @@ jobs:
           if ($headers -notmatch 'POWERPC|PPC') { throw 'Compiled object is not a PowerPC object' }
           Write-Output 'PPC32BE target probe compiled.'
 
+      - name: Verify Vortex SDK bridge headers and PPC32BE compile probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python toolchain/vortex-xbox-sdk/tools/check_headers.py
+          if ($LASTEXITCODE -ne 0) { throw 'check_headers.py failed' }
+          python toolchain/vortex-xbox-sdk/tools/test_verify.py
+          if ($LASTEXITCODE -ne 0) { throw 'test_verify.py failed' }
+          $clang = 'toolchain\build-msvc-clean\bin\clang.exe'
+          & $clang '--config=tools/build/xbox360-clang.cfg' -std=c++14 -O2 -nostdinc -I toolchain/vortex-xbox-sdk/include -c toolchain/vortex-xbox-sdk/tools/bridge_probe.cpp -o out\bridge_probe.obj
+          if ($LASTEXITCODE -ne 0) { throw 'Vortex SDK bridge PPC32BE probe compile failed' }
+          python toolchain/vortex-xbox-sdk/tools/verify_ppc32be.py out\bridge_probe.obj
+          if ($LASTEXITCODE -ne 0) { throw 'verify_ppc32be.py rejected bridge probe object' }
+
       - name: Fetch open-source dependencies
         shell: pwsh
         run: |
@@ -139,6 +153,19 @@ jobs:
           if ($actual -ne $expected) { throw "Toolchain SHA256 mismatch: $actual" }
           Expand-Archive -Path $zip -DestinationPath . -Force
           Remove-Item -LiteralPath $zip
+
+      - name: Verify Vortex SDK bridge against licensed XEDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python toolchain/vortex-xbox-sdk/tools/sdk_env.py
+          if ($LASTEXITCODE -ne 0) { throw 'OpenXeChain toolchain or bridge check failed' }
+          python toolchain/vortex-xbox-sdk/tools/check_headers.py
+          if ($LASTEXITCODE -ne 0) { throw 'check_headers.py failed' }
+          python toolchain/vortex-xbox-sdk/tools/test_verify.py
+          if ($LASTEXITCODE -ne 0) { throw 'test_verify.py failed' }
+          python toolchain/vortex-xbox-sdk/tools/compile_xbox.py --bridge-headers platform/xbox360/runtime/process_api.cpp platform/xbox360/gpu/xbox_d3d9_webgl.cpp
+          if ($LASTEXITCODE -ne 0) { throw 'Vortex SDK bridge compile failed with XEDK headers' }
 
       - name: Fetch open-source dependencies
         shell: pwsh

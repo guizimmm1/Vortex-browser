@@ -1,0 +1,35 @@
+/* Vortex Xbox SDK Bridge - nuiapi.h (DECLARATION ONLY, unverified ABI subset). */
+#ifndef VORTEX_XBOX_SDK_NUIAPI_H
+#define VORTEX_XBOX_SDK_NUIAPI_H
+#include "xtl.h"
+#include "d3d9.h"
+#ifdef __cplusplus
+extern "C" {
+#define NUI_INITIALIZE_FLAG_USES_COLOR 0x00000001
+#define NUI_INITIALIZE_FLAG_USES_DEPTH 0x00000002
+#define NUI_INITIALIZE_FLAG_USES_AUDIO 0x10000000
+#define NUI_INITIALIZE_DEFAULT_HARDWARE_THREAD 0x00000000
+#define NUI_IMAGE_TYPE_COLOR 1
+#define NUI_IMAGE_RESOLUTION_640x480 2
+#define NUI_IMAGE_RESOLUTION_1280x960 3
+typedef struct _NUI_IMAGE_FRAME {
+    LONG liTimeStamp;
+    DWORD dwFrameNumber;
+    DWORD eImageType;
+    DWORD eResolution;
+    IDirect3DTexture9 *pFrameTexture;
+    DWORD dwFrameFlags;
+    DWORD ViewArea;
+    DWORD Reserved0;
+    DWORD Reserved1;
+} NUI_IMAGE_FRAME;
+typedef struct _NUI_IMAGE_STREAM_PARAMETERS { DWORD Resolution; DWORD ImageFormat; DWORD Flags; HANDLE hFrameEvent; } NUI_IMAGE_STREAM_PARAMETERS;
+HRESULT VX_DECLSPEC_IMPORT VX_STDCALL NuiInitialize(DWORD, DWORD);
+VOID VX_DECLSPEC_IMPORT VX_STDCALL NuiShutdown(VOID);
+HRESULT VX_DECLSPEC_IMPORT VX_STDCALL NuiImageStreamOpen(DWORD, DWORD, DWORD, DWORD, HANDLE, HANDLE *);
+HRESULT VX_DECLSPEC_IMPORT VX_STDCALL NuiImageStreamGetNextFrame(HANDLE, DWORD, const NUI_IMAGE_FRAME **);
+HRESULT VX_DECLSPEC_IMPORT VX_STDCALL NuiImageStreamReleaseFrame(HANDLE, const NUI_IMAGE_FRAME *);
+HRESULT VX_DECLSPEC_IMPORT VX_STDCALL NuiAudioGetCaptureDevices(void *);
+}
+#endif
+#endif

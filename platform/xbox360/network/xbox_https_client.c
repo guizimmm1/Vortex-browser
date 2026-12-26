@@ -766,6 +766,25 @@ static volatile int g_async_pending = 0;
 static volatile int g_async_started = 0;
 static volatile int g_async_cancel_flag = 0;
 
+/* Cross-core counters (Core 1 UI/WebKit reads, Core 2 curl thread writes) must use real
+ * atomics on Xenon's weakly ordered PPC32BE: volatile alone has no memory barrier. */
+static unsigned async_gen_load(void)
+{
+    return __atomic_load_n(&g_async_gen, __ATOMIC_SEQ_CST);
+}
+static int async_inflight_load(void)
+{
+    return __atomic_load_n(&g_async_inflight, __ATOMIC_SEQ_CST);
+}
+static void async_inflight_store(int value)
+{
+    __atomic_store_n(&g_async_inflight, value, __ATOMIC_SEQ_CST);
+}
+static int async_pending_load(void)
+{
+    return __atomic_load_n(&g_async_pending, __ATOMIC_SEQ_CST);
+}
+
 static char* dup_cstr(const char* s)
 {
     if (!s) return NULL;
@@ -907,10 +926,10 @@ static void* async_net_thread_main(void* arg)
     AsyncSlot slots[XC_ASYNC_MAX_PARALLEL];
     memset(slots, 0, sizeof(slots));
     int active_cnt = 0;
-    unsigned local_gen = g_async_gen;
+    unsigned local_gen = async_gen_load();
 
     for (;;) {
-        unsigned cur_gen = g_async_gen;
+        unsigned cur_gen = async_gen_load();
         if (cur_gen != local_gen) {
             /* Cancel all in-flight transfers from old generation immediately */
             for (int i = 0; i < XC_ASYNC_MAX_PARALLEL; ++i) {
@@ -936,8 +955,8 @@ static void* async_net_thread_main(void* arg)
                 }
             }
             active_cnt = 0;
-            g_async_inflight = 0;
-            g_async_cancel_flag = 0;
+            async_inflight_store(0);
+            __atomic_store_n(&g_async_cancel_flag, 0, __ATOMIC_SEQ_CST);
             local_gen = cur_gen;
         }
 
@@ -950,12 +969,13 @@ static void* async_net_thread_main(void* arg)
                 g_async_pend_head = j->next;
                 if (!g_async_pend_head) g_async_pend_tail = NULL;
                 j->next = NULL;
-                if (g_async_pending > 0) --g_async_pending;
+                if (async_pending_load() > 0)
+                    __atomic_fetch_sub(&g_async_pending, 1, __ATOMIC_SEQ_CST);
             }
             xc_rt_mutex_unlock(&g_async_mtx);
             if (!j) break;
 
-            if (j->generation != g_async_gen) {
+            if (j->generation != async_gen_load()) {
                 j->ok = 0;
                 j->resp.error_code = XC_FETCH_ERR_CANCELLED;
                 xc_rt_mutex_lock(&g_async_mtx);
@@ -995,7 +1015,7 @@ static void* async_net_thread_main(void* arg)
             setup_async_slot_easy(sl, j, 0);
             curl_multi_add_handle(multi, e);
             ++active_cnt;
-            g_async_inflight = active_cnt;
+            async_inflight_store(active_cnt);
         }
 
         if (active_cnt == 0) {
@@ -1016,7 +1036,7 @@ static void* async_net_thread_main(void* arg)
             CURLcode rc = msg->data.result;
 
             /* Automatic clean TLS retry once on stale connection / rc=35 */
-            if (sl && !sl->retried_tls && sl->job && sl->job->generation == g_async_gen &&
+            if (sl && !sl->retried_tls && sl->job && sl->job->generation == async_gen_load() &&
                 (rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_RECV_ERROR ||
                  rc == CURLE_SEND_ERROR || rc == CURLE_GOT_NOTHING)) {
                 curl_multi_remove_handle(multi, e);
@@ -1049,7 +1069,7 @@ static void* async_net_thread_main(void* arg)
                 sl->job = NULL;
                 sl->active = 0;
                 --active_cnt;
-                g_async_inflight = active_cnt;
+                async_inflight_store(active_cnt);
                 continue;
             }
 
@@ -1083,7 +1103,7 @@ static void* async_net_thread_main(void* arg)
                     j->resp.response_headers_len = sl->ctx.hdrs_len;
                     sl->ctx.hdrs = NULL;
                 }
-                if (rc == CURLE_OK && j->generation == g_async_gen) {
+                if (rc == CURLE_OK && j->generation == async_gen_load()) {
                     j->resp.body = sl->ctx.body;
                     j->resp.length = sl->ctx.body_len;
                     sl->ctx.body = NULL;
@@ -1098,7 +1118,7 @@ static void* async_net_thread_main(void* arg)
                 } else {
                     j->ok = 0;
                     j->resp.native_error = (int)rc;
-                    j->resp.error_code = (j->generation != g_async_gen || rc == CURLE_ABORTED_BY_CALLBACK)
+                    j->resp.error_code = (j->generation != async_gen_load() || rc == CURLE_ABORTED_BY_CALLBACK)
                         ? XC_FETCH_ERR_CANCELLED : XC_FETCH_ERR_CONNECT;
                 }
 
@@ -1120,10 +1140,10 @@ static void* async_net_thread_main(void* arg)
                 memset(sl, 0, sizeof(*sl));
             }
             if (active_cnt > 0) --active_cnt;
-            g_async_inflight = active_cnt;
+            async_inflight_store(active_cnt);
         }
 
-        if (still_running > 0 && g_async_gen == local_gen) {
+        if (still_running > 0 && async_gen_load() == local_gen) {
             int numfds = 0;
             curl_multi_wait(multi, NULL, 0, 15, &numfds);
         }
@@ -1133,15 +1153,15 @@ static void* async_net_thread_main(void* arg)
 
 static void ensure_async_net_thread(void)
 {
-    if (g_async_started) return;
+    if (__atomic_load_n(&g_async_started, __ATOMIC_SEQ_CST)) return;
     xc_rt_mutex_lock(&g_async_mtx);
-    if (!g_async_started) {
-        g_async_started = 1;
+    if (!__atomic_load_n(&g_async_started, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&g_async_started, 1, __ATOMIC_SEQ_CST);
         xc_rt_thread th;
         if (xc_rt_thread_create_with_stack(&th, async_net_thread_main, NULL, 256u * 1024u) == 0)
             xc_rt_thread_detach(&th);
         else
-            g_async_started = 0;
+            __atomic_store_n(&g_async_started, 0, __ATOMIC_SEQ_CST);
     }
     xc_rt_mutex_unlock(&g_async_mtx);
 }
@@ -1179,13 +1199,14 @@ unsigned xc_https_async_submit(
     j->user_data = user_data;
 
     xc_rt_mutex_lock(&g_async_mtx);
-    j->generation = g_async_gen;
-    g_async_cancel_flag = 0;
+    j->generation = async_gen_load();
+    /* Do not clear g_async_cancel_flag here: an old in-flight transfer may still be aborting.
+     * The Core 2 thread clears it only after it has consumed the generation bump. */
     j->next = NULL;
     if (g_async_pend_tail) g_async_pend_tail->next = j;
     else g_async_pend_head = j;
     g_async_pend_tail = j;
-    ++g_async_pending;
+    __atomic_fetch_add(&g_async_pending, 1, __ATOMIC_SEQ_CST);
     xc_rt_mutex_unlock(&g_async_mtx);
     return 1;
 }
@@ -1219,15 +1240,15 @@ int xc_https_async_poll_done(
 
 void xc_https_async_cancel_all(void)
 {
+    __atomic_store_n(&g_async_cancel_flag, 1, __ATOMIC_SEQ_CST);
     xc_rt_mutex_lock(&g_async_mtx);
-    ++g_async_gen;
-    g_async_cancel_flag = 1;
+    __atomic_fetch_add(&g_async_gen, 1, __ATOMIC_SEQ_CST);
     xc_rt_mutex_unlock(&g_async_mtx);
 }
 
 int xc_https_async_active_count(void)
 {
-    return g_async_pending + g_async_inflight;
+    return async_pending_load() + async_inflight_load();
 }
 
 int xc_https_request(

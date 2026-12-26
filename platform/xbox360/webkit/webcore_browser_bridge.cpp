@@ -205,7 +205,7 @@ static char g_last_redir_url[512] = { 0 };
 static unsigned g_last_redir_ms = 0;
 static int g_last_redir_count = 0;
 static bool g_vp_dirty = true;
-static WebCore::Page* g_page = nullptr;
+static RefPtr<WebCore::Page> g_page;
 
 /* Real LocalFrameLoaderClient for Xbox 360:
  *  - Supplies authentic Chrome 131 Desktop/Mobile User-Agent to navigator.userAgent & ResourceRequest
@@ -469,22 +469,66 @@ static bool g_pending_form_nav = false;
 static char g_pending_form_method[16] = { 0 };
 static char g_pending_form_url[2048] = { 0 };
 static char g_pending_form_body[4096] = { 0 };
+static unsigned g_nav_generation = 0;
+static unsigned g_pending_form_generation = 0;
+static bool g_page_rebuilding = false;
+static bool g_rebuild_deferred = false;
+static XcBrowserState* g_rebuild_deferred_state = nullptr;
+static xc_webcore_log_fn g_rebuild_deferred_log = nullptr;
+static bool g_rebuild_deferred_close_all = false;
+static unsigned long g_rebuild_deferred_free_before = 0;
+static bool g_test_force_page_create_fail = false;
+static unsigned g_form_nav_started_count = 0;
+static unsigned g_form_nav_skipped_count = 0;
+static XcBrowserState* g_last_rebuild_state = nullptr;
+static xc_webcore_log_fn g_last_rebuild_log = nullptr;
+static unsigned g_page_recovery_after_ms = 0;
+static unsigned g_page_recovery_attempts = 0;
 
-extern "C" void xc_queue_form_navigation(const char* method, const char* url, const char* body)
+static void clear_pending_form_navigation()
 {
-    if (!url || !*url) return;
+    g_pending_form_nav = false;
+    g_pending_form_generation = 0;
+    g_pending_form_method[0] = 0;
+    g_pending_form_url[0] = 0;
+    g_pending_form_body[0] = 0;
+}
+
+extern "C" unsigned xc_browser_engine_nav_generation(void)
+{
+    return g_nav_generation;
+}
+
+extern "C" void xc_queue_form_navigation_for_generation(const char* method, const char* url, const char* body, unsigned generation)
+{
+    if (!url || !*url || g_nav_cancel || g_page_rebuilding)
+        return;
+    if (generation != g_nav_generation) {
+        ++g_form_nav_skipped_count;
+        char m[160];
+        ::_snprintf(m, sizeof(m) - 1, "FORM_NAV_STALE_ORIGIN origin_gen=%u current_gen=%u\r\n", generation, g_nav_generation);
+        m[sizeof(m) - 1] = 0;
+        xc_diag_log(m);
+        return;
+    }
     ::_snprintf(g_pending_form_method, sizeof(g_pending_form_method) - 1, "%s", (method && *method) ? method : "GET");
     g_pending_form_method[sizeof(g_pending_form_method) - 1] = 0;
     ::_snprintf(g_pending_form_url, sizeof(g_pending_form_url) - 1, "%s", url);
     g_pending_form_url[sizeof(g_pending_form_url) - 1] = 0;
     ::_snprintf(g_pending_form_body, sizeof(g_pending_form_body) - 1, "%s", body ? body : "");
     g_pending_form_body[sizeof(g_pending_form_body) - 1] = 0;
+    g_pending_form_generation = generation;
     g_pending_form_nav = true;
     char m[256];
     ::_snprintf(m, sizeof(m) - 1, "FORM_NAV_QUEUED method=%s body_len=%u url=%.160s\r\n",
         g_pending_form_method, (unsigned)std::strlen(g_pending_form_body), g_pending_form_url);
     m[sizeof(m) - 1] = 0;
     xc_diag_log(m);
+}
+
+extern "C" void xc_queue_form_navigation(const char* method, const char* url, const char* body)
+{
+    xc_queue_form_navigation_for_generation(method, url, body, g_nav_generation);
 }
 
 extern "C" void xc_set_diag_logger(xc_webcore_log_fn fn)
@@ -519,7 +563,10 @@ extern "C" int xc_xbox_net_pending_count(void);
 extern "C" void xc_xbox_net_set_offline(int offline);
 extern "C" int xc_xbox_net_is_offline(void);
 extern "C" void xc_subres_cache_clear(void);
+extern "C" size_t xc_subres_cache_bytes(void);
 extern "C" void xc_xbox_blob_registry_clear(void);
+extern "C" unsigned xc_xbox_blob_registry_count(void);
+extern "C" unsigned xc_xbox_custom_font_live_count(void);
 extern "C" void xc_disk_cache_clear(void);
 extern "C" void xc_disk_cache_put_html(const char* url, const char* html, unsigned len, const char* content_type);
 extern "C" int xc_disk_cache_verify(void);
@@ -537,7 +584,9 @@ extern "C" int sqlite3_release_memory(int);
 
 extern "C" void xc_browser_engine_cancel_load(void)
 {
+    ++g_nav_generation;
     g_nav_cancel = 1;
+    clear_pending_form_navigation();
     xc_xbox_net_bump_gen();
     xc_https_async_cancel_all();
 }
@@ -1338,26 +1387,10 @@ static void repaint_viewport_if_needed(const XcBrowserState* st)
     g_vp_dirty = false;
 }
 
-} // namespace
-
-extern "C" int xc_browser_engine_init(const void* ttf_bytes, unsigned ttf_size, xc_webcore_log_fn log)
+static RefPtr<WebCore::Page> create_webcore_page()
 {
-    if (g_page) return 1;
-    if (!xc_jsc_initialize_icu(log)) return 0;
-    if (!xc_xbox_font_provider_init(ttf_bytes, ttf_size, log)) return 0;
-
-    JSC::initialize([] {
-        /* Keep all 3 physical cores active (Core 0 UI, Core 1 WebKit, Core 2 parallel curl_multi),
-         * while keeping JSC GC synchronous to prevent Xbox 360 concurrent-GC race power-offs. */
-        JSC::Options::useConcurrentGC() = false;
-        JSC::Options::numberOfGCMarkers() = 1;
-        JSC::Options::usePollingTraps() = true;
-        JSC::Options::maxPerThreadStackUsage() = 2560 * 1024;
-    });
-    WTF::initializeMainThread();
-
-    xc_xbox_platform_strategies_init();
-    xc_set_subresource_fetcher(subresource_https_fetch, subresource_https_free);
+    if (g_test_force_page_create_fail)
+        return nullptr;
     auto cfg = WebCore::pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
     cfg.cookieJar = WebCore::CookieJar::create(adoptRef(*new XboxStorageSessionProvider()));
     cfg.databaseProvider = adoptRef(*new XboxDatabaseProvider());
@@ -1384,7 +1417,8 @@ extern "C" int xc_browser_engine_init(const void* ttf_bytes, unsigned ttf_size, 
     WebCore::MemoryCache::singleton().setCapacities(0, 2u * 1024u * 1024u, 6u * 1024u * 1024u);
 
     RefPtr frame = page->localMainFrame();
-    if (!frame) return 0;
+    if (!frame)
+        return nullptr;
     frame->setView(WebCore::LocalFrameView::create(*frame));
     frame->init();
     if (RefPtr view = frame->view()) {
@@ -1398,7 +1432,32 @@ extern "C" int xc_browser_engine_init(const void* ttf_bytes, unsigned ttf_size, 
     page->focusController().setFocused(true);
     page->focusController().setFocusedFrame(frame.get());
 
-    g_page = &page.leakRef();
+    RefPtr<WebCore::Page> result = page.get();
+    return result;
+}
+
+} // namespace
+
+extern "C" int xc_browser_engine_init(const void* ttf_bytes, unsigned ttf_size, xc_webcore_log_fn log)
+{
+    if (g_page) return 1;
+    if (!xc_jsc_initialize_icu(log)) return 0;
+    if (!xc_xbox_font_provider_init(ttf_bytes, ttf_size, log)) return 0;
+
+    JSC::initialize([] {
+        /* Keep all 3 physical cores active (Core 0 UI, Core 1 WebKit, Core 2 parallel curl_multi),
+         * while keeping JSC GC synchronous to prevent Xbox 360 concurrent-GC race power-offs. */
+        JSC::Options::useConcurrentGC() = false;
+        JSC::Options::numberOfGCMarkers() = 1;
+        JSC::Options::usePollingTraps() = true;
+        JSC::Options::maxPerThreadStackUsage() = 2560 * 1024;
+    });
+    WTF::initializeMainThread();
+
+    xc_xbox_platform_strategies_init();
+    xc_set_subresource_fetcher(subresource_https_fetch, subresource_https_free);
+    g_page = create_webcore_page();
+    if (!g_page) return 0;
     xc_audio_init();
     if (log) log("browser-engine init pass=1\r\n");
     return 1;
@@ -1561,28 +1620,69 @@ extern "C" void xc_browser_engine_translate_page(const XcBrowserState* st)
     g_vp_dirty = true;
 }
 
-extern "C" void xc_browser_engine_close_all_and_purge(XcBrowserState* st, xc_webcore_log_fn log)
+static void log_memory_snapshot(const char* tag)
 {
-    if (!st) return;
-    unsigned long freeBefore = xc_rt_avail_phys_mb();
-    xc_browser_engine_cancel_load();
-    xc_xbox_net_cancel_all();
-    xc_xbox_blob_registry_clear();
-    xc_subres_cache_clear();
-    xc_ppc32_jit_invalidate_all();
+    unsigned long freeMb = xc_rt_avail_phys_mb();
+    unsigned memCacheBytes = WebCore::MemoryCache::singleton().size();
+    size_t jsHeapSize = 0;
+    size_t jsHeapCapacity = 0;
+    size_t jsExtraMemory = 0;
     if (g_page) {
         if (RefPtr frame = g_page->localMainFrame()) {
-            frame->loader().stopAllLoaders();
-            while (RefPtr child = frame->tree().firstChild()) {
-                if (auto* lf = dynamicDowncast<WebCore::LocalFrame>(child.get()))
-                    lf->loader().detachFromParent();
-                else
-                    break;
+            if (auto* go = frame->script().globalObject(WebCore::mainThreadNormalWorldSingleton())) {
+                JSC::VM& vm = go->vm();
+                jsHeapSize = vm.heap.size();
+                jsHeapCapacity = vm.heap.capacity();
+                jsExtraMemory = vm.heap.extraMemorySize();
             }
         }
     }
-    xc_tab_close_all_to_home(st);
-    xc_browser_engine_load_active(st, log);
+    size_t fontCount = 0;
+    size_t inactiveFontCount = 0;
+    if (WebCore::FontCache* fontCache = WebCore::FontCache::forCurrentThreadIfExists()) {
+        fontCount = fontCache->fontCount();
+        inactiveFontCount = fontCache->inactiveFontCount();
+    }
+    char m[448];
+    ::_snprintf(m, sizeof(m) - 1,
+        "MEM_SNAPSHOT tag=%s free_mb=%lu memcache_bytes=%u js_heap=%lu js_cap=%lu js_extra=%lu subres_bytes=%lu blobs=%u fonts=%lu inactive_fonts=%lu custom_loaded=%u custom_live=%u vp_cap_bytes=%lu\r\n",
+        tag ? tag : "?", freeMb, memCacheBytes,
+        static_cast<unsigned long>(jsHeapSize), static_cast<unsigned long>(jsHeapCapacity),
+        static_cast<unsigned long>(jsExtraMemory),
+        static_cast<unsigned long>(xc_subres_cache_bytes()),
+        xc_xbox_blob_registry_count(),
+        static_cast<unsigned long>(fontCount), static_cast<unsigned long>(inactiveFontCount),
+        xc_xbox_custom_font_count(), xc_xbox_custom_font_live_count(),
+        static_cast<unsigned long>(g_vp_pixels.capacity()));
+    m[sizeof(m) - 1] = 0;
+    xc_diag_log(m);
+}
+
+static bool async_teardown_safe()
+{
+    int drained = xc_xbox_net_pump_completed();
+    return drained == 0 && xc_xbox_net_pending_count() == 0 && xc_subresource_active_count() == 0;
+}
+
+/* Timeout is NOT proof of cancellation. This returns true only after repeated quiet passes with zero jobs. */
+static bool drain_canceled_async(unsigned maxWaitMs)
+{
+    unsigned waitStart = xc_xnet_now_ms();
+    int quietPasses = 0;
+    while (xc_xnet_now_ms() - waitStart < maxWaitMs) {
+        if (async_teardown_safe()) {
+            if (++quietPasses >= 2)
+                return true;
+            xc_rt_sleep_ns(5000000LL);
+        } else {
+            quietPasses = 0;
+        }
+    }
+    return false;
+}
+
+static int complete_page_teardown_and_rebuild(xc_webcore_log_fn log)
+{
     WebCore::MemoryCache::singleton().evictResources();
     WebCore::FontCache::forCurrentThread().invalidate();
     WebCore::jettisonExpensiveObjectsOnTopLevelNavigation();
@@ -1601,9 +1701,115 @@ extern "C" void xc_browser_engine_close_all_and_purge(XcBrowserState* st, xc_web
             }
         }
     }
+    log_memory_snapshot("rebuild-after-gc");
+
+    /* Last reference: Page::~Page detaches frames, closes back/forward state and deletes the JSC VM. */
+    g_page = nullptr;
+    xc_xbox_blob_registry_clear();
+    xc_subres_cache_clear();
+    WebCore::FontCache::forCurrentThread().invalidate();
+    WebCore::MemoryCache::singleton().evictResources();
+    std::vector<uint8_t>().swap(g_vp_pixels);
+    g_vp_w = 0;
+    g_vp_h = 0;
+    g_has_valid_vp_buffer = false;
+    g_scroll_only_dirty = false;
+    g_last_paint_scroll_x = 0;
+    g_last_paint_scroll_y = 0;
+    g_vp_dirty = true;
+    log_memory_snapshot("rebuild-page-destroyed");
+
+    /* Bounded retries after clean teardown. Never leave g_page_rebuilding stuck or partially initialized. */
+    for (int attempt = 0; attempt < 3 && !g_page; ++attempt) {
+        if (attempt > 0) {
+            WebCore::MemoryCache::singleton().evictResources();
+            WebCore::releaseMemory(WTF::Critical::Yes, WTF::Synchronous::Yes);
+            xc_rt_heap_compact();
+        }
+        g_page = create_webcore_page();
+    }
+    g_page_rebuilding = false;
+    if (!g_page) {
+        g_nav_cancel = 1;
+        g_shields_state = nullptr;
+        clear_pending_form_navigation();
+        /* Never leave the browser permanently page-less: the tick loop retries creation with backoff. */
+        g_page_recovery_after_ms = xc_xnet_now_ms() + 1500u;
+        g_page_recovery_attempts = 0;
+        log_memory_snapshot("rebuild-failed");
+        if (log) log("browser-engine page rebuild pass=0 (recovery scheduled)\r\n");
+        return 0;
+    }
+    xc_audio_init();
+    g_nav_cancel = 0;
+    g_page_recovery_after_ms = 0;
+    g_page_recovery_attempts = 0;
+    log_memory_snapshot("rebuild-after");
+    if (log) log("browser-engine page rebuild pass=1\r\n");
+    return 1;
+}
+
+/* Returns 1=rebuilt, 2=deferred because canceled jobs are still draining, 0=failed. */
+static int begin_page_rebuild(XcBrowserState* st, xc_webcore_log_fn log, bool closeAll)
+{
+    if (g_rebuild_deferred)
+        return 2;
+    if (st)
+        g_last_rebuild_state = st;
+    if (log)
+        g_last_rebuild_log = log;
+    log_memory_snapshot("rebuild-before");
+    g_page_rebuilding = true;
+    xc_browser_engine_cancel_load();
+    xc_xbox_net_cancel_all();
+    xc_xbox_blob_registry_clear();
+    xc_subres_cache_clear();
+    xc_ppc32_jit_invalidate_all();
+    xc_audio_stop();
+    g_shields_state = nullptr;
+    if (g_page) {
+        if (RefPtr frame = g_page->localMainFrame()) {
+            frame->loader().stopAllLoaders();
+            while (RefPtr child = frame->tree().firstChild()) {
+                if (auto* lf = dynamicDowncast<WebCore::LocalFrame>(child.get()))
+                    lf->loader().detachFromParent();
+                else
+                    break;
+            }
+        }
+    }
+    /* Disconnect WebSockets first, then drain queued RunLoop callbacks while the old Page is still alive.
+     * Old callbacks see a null client. Old form callbacks are also rejected by their document generation. */
+    xc_xbox_websocket_close_all_for_teardown();
+    WTF::RunLoop::cycle();
+    WTF::RunLoop::cycle();
+
+    if (!drain_canceled_async(250u)) {
+        g_rebuild_deferred = true;
+        g_rebuild_deferred_state = st;
+        g_rebuild_deferred_log = log;
+        g_rebuild_deferred_close_all = closeAll;
+        log_memory_snapshot("rebuild-deferred");
+        if (log) log("browser-engine page rebuild deferred waiting async jobs\r\n");
+        return 2;
+    }
+    g_rebuild_deferred = false;
+    return complete_page_teardown_and_rebuild(log);
+}
+
+static void finish_purge_after_rebuild(XcBrowserState* st, xc_webcore_log_fn log, unsigned long freeBefore)
+{
+    if (!st || !g_page) return;
+    xc_tab_close_all_to_home(st);
+    xc_browser_engine_load_active(st, log);
+    WebCore::MemoryCache::singleton().evictResources();
+    WebCore::FontCache::forCurrentThread().invalidate();
+    WebCore::jettisonExpensiveObjectsOnTopLevelNavigation();
+    WebCore::releaseMemory(WTF::Critical::Yes, WTF::Synchronous::Yes);
     sqlite3_release_memory(0x7fffffff);
     xc_rt_heap_compact();
     unsigned long freeAfter = xc_rt_avail_phys_mb();
+    log_memory_snapshot("purge-after");
     {
         char m[128];
         ::_snprintf(m, sizeof(m) - 1, "RAM_PURGE_DETAIL free_before=%luMB free_after=%luMB delta=%+ldMB\r\n",
@@ -1614,6 +1820,29 @@ extern "C" void xc_browser_engine_close_all_and_purge(XcBrowserState* st, xc_web
     ::_snprintf(st->status_notice, sizeof(st->status_notice) - 1, "%s", xc_lang_get("val_purged"));
     st->status_notice[sizeof(st->status_notice) - 1] = 0;
     g_vp_dirty = true;
+}
+
+extern "C" int xc_browser_engine_rebuild_page(XcBrowserState* st, xc_webcore_log_fn log)
+{
+    return begin_page_rebuild(st, log, false);
+}
+
+extern "C" void xc_browser_engine_close_all_and_purge(XcBrowserState* st, xc_webcore_log_fn log)
+{
+    if (!st) return;
+    unsigned long freeBefore = xc_rt_avail_phys_mb();
+    log_memory_snapshot("purge-before");
+    int rebuildResult = begin_page_rebuild(st, log, true);
+    if (rebuildResult == 2) {
+        g_rebuild_deferred_close_all = true;
+        g_rebuild_deferred_free_before = freeBefore;
+        return;
+    }
+    if (rebuildResult != 1) {
+        log_memory_snapshot("purge-failed");
+        return;
+    }
+    finish_purge_after_rebuild(st, log, freeBefore);
 }
 
 extern "C" void xc_browser_engine_low_memory_trim(void)
@@ -1969,7 +2198,9 @@ static void inject_shields_and_hw_apis(XcBrowserState* st, const char* page_url)
 
 extern "C" void xc_browser_engine_load_active(XcBrowserState* st, xc_webcore_log_fn log)
 {
-    if (!g_page || !st || st->tab_count == 0) return;
+    if (!g_page || !st || st->tab_count == 0 || g_page_rebuilding) return;
+    clear_pending_form_navigation();
+    ++g_nav_generation;
     g_nav_cancel = 0;
     g_shields_state = st;
     st->shields_blocked_count = 0;
@@ -2371,6 +2602,57 @@ extern "C" int xc_browser_engine_is_dirty(void)
 
 extern "C" int xc_browser_engine_tick(void)
 {
+    if (g_rebuild_deferred) {
+        /* The old Page stays alive and stopped until repeated quiet passes confirm all async jobs are gone. */
+        if (drain_canceled_async(20u)) {
+            XcBrowserState* st = g_rebuild_deferred_state;
+            xc_webcore_log_fn log = g_rebuild_deferred_log;
+            bool closeAll = g_rebuild_deferred_close_all;
+            unsigned long freeBefore = g_rebuild_deferred_free_before;
+            g_rebuild_deferred = false;
+            g_rebuild_deferred_state = nullptr;
+            g_rebuild_deferred_log = nullptr;
+            g_rebuild_deferred_close_all = false;
+            g_rebuild_deferred_free_before = 0;
+            int r = complete_page_teardown_and_rebuild(log);
+            if (r == 1 && st) {
+                if (closeAll)
+                    finish_purge_after_rebuild(st, log, freeBefore);
+                else
+                    xc_browser_engine_load_active(st, log);
+            }
+        }
+        return 0;
+    }
+    if (!g_page && !g_page_rebuilding) {
+        /* Safe recovery after a failed Page creation: retry with backoff instead of staying dead forever. */
+        unsigned nowMs = xc_xnet_now_ms();
+        if (g_page_recovery_after_ms == 0)
+            g_page_recovery_after_ms = nowMs + 1500u;
+        if (static_cast<long>(nowMs - g_page_recovery_after_ms) >= 0) {
+            g_page_recovery_after_ms = nowMs + 2000u;
+            ++g_page_recovery_attempts;
+            g_page = create_webcore_page();
+            if (g_page) {
+                xc_audio_init();
+                g_nav_cancel = 0;
+                g_page_recovery_after_ms = 0;
+                g_vp_dirty = true;
+                char m[160];
+                ::_snprintf(m, sizeof(m) - 1, "browser-engine page recovery attempts=%u pass=1\r\n", g_page_recovery_attempts);
+                m[sizeof(m) - 1] = 0;
+                if (g_last_rebuild_log) g_last_rebuild_log(m);
+                log_memory_snapshot("page-recovered");
+                if (g_last_rebuild_state && g_last_rebuild_state->tab_count > 0) {
+                    xc_browser_engine_load_active(g_last_rebuild_state, g_last_rebuild_log);
+                    return 1;
+                }
+            } else {
+                log_memory_snapshot("page-recovery-failed");
+                if (g_last_rebuild_log) g_last_rebuild_log("browser-engine page recovery pass=0\r\n");
+            }
+        }
+    }
     if (g_nav_cancel) {
         xc_xbox_net_pump_completed();
         return 0;
@@ -2402,12 +2684,23 @@ extern "C" int xc_browser_engine_tick(void)
         m[sizeof(m) - 1] = 0;
         xc_diag_log(m);
     }
-    if (g_pending_form_nav && g_page) {
-        g_pending_form_nav = false;
+    if (g_pending_form_nav && g_page && !g_page_rebuilding) {
+        const unsigned pendingGeneration = g_pending_form_generation;
         char method[16], url[2048], body[4096];
         std::memcpy(method, g_pending_form_method, sizeof(method));
         std::memcpy(url, g_pending_form_url, sizeof(url));
         std::memcpy(body, g_pending_form_body, sizeof(body));
+        clear_pending_form_navigation();
+        if (g_nav_cancel || pendingGeneration != g_nav_generation) {
+            ++g_form_nav_skipped_count;
+            char m[160];
+            ::_snprintf(m, sizeof(m) - 1, "FORM_NAV_SKIPPED pending_gen=%u current_gen=%u cancel=%d\r\n",
+                pendingGeneration, g_nav_generation, g_nav_cancel);
+            m[sizeof(m) - 1] = 0;
+            xc_diag_log(m);
+            return 0;
+        }
+        ++g_form_nav_started_count;
         bool isPost = (method[0] == 'P' || method[0] == 'p');
         char extraHdrs[1280];
         extraHdrs[0] = 0;
@@ -2448,7 +2741,8 @@ extern "C" int xc_browser_engine_tick(void)
             m[sizeof(m) - 1] = 0;
             xc_diag_log(m);
         }
-        if (resp.body && resp.length > 0 && !g_nav_cancel && (ok || (resp.http_status >= 400 && resp.http_status < 600))) {
+        if (resp.body && resp.length > 0 && !g_nav_cancel && pendingGeneration == g_nav_generation
+            && !g_page_rebuilding && (ok || (resp.http_status >= 400 && resp.http_status < 600))) {
             const char* effUrl = resp.final_url[0] ? resp.final_url : fullUrl;
             if (g_shields_state && g_shields_state->tab_count > 0) {
                 ::_snprintf(g_shields_state->tabs[g_shields_state->active_tab].url, XC_URL_MAX - 1, "%s", effUrl);
@@ -2498,6 +2792,67 @@ extern "C" unsigned xc_browser_run_stage7_selftest(
 {
     unsigned failures = 0;
     char line[320];
+
+    // 0. Pending form navigation cancellation and stale-generation rejection (no network)
+    {
+        unsigned genBefore = g_nav_generation;
+        xc_queue_form_navigation("GET", "https://pending.invalid/", "");
+        bool queued = g_pending_form_nav && g_pending_form_generation == genBefore;
+        xc_browser_engine_cancel_load();
+        bool cleared = !g_pending_form_nav && g_nav_generation == genBefore + 1;
+        xc_queue_form_navigation("GET", "https://pending.invalid/", "");
+        bool rejectedWhileCancelled = !g_pending_form_nav;
+        g_nav_cancel = 0;
+        xc_queue_form_navigation("GET", "https://pending.invalid/", "");
+        g_pending_form_generation = genBefore;
+        unsigned startedBefore = g_form_nav_started_count;
+        unsigned skippedBefore = g_form_nav_skipped_count;
+        xc_browser_engine_tick();
+        bool rejected = !g_pending_form_nav && g_form_nav_started_count == startedBefore
+            && g_form_nav_skipped_count == skippedBefore + 1;
+        bool pending_ok = queued && cleared && rejectedWhileCancelled && rejected;
+        if (!pending_ok) ++failures;
+        ::_snprintf(line, sizeof(line) - 1,
+            "test-pending-nav queued=%d cleared=%d cancel_reject=%d rejected=%d pass=%d\r\n",
+            queued ? 1 : 0, cleared ? 1 : 0, rejectedWhileCancelled ? 1 : 0, rejected ? 1 : 0, pending_ok ? 1 : 0);
+        line[sizeof(line) - 1] = 0;
+        if (log) log(line);
+        g_nav_cancel = 0;
+    }
+
+    // 0b. Repeated rebuild, stale-origin callback rejection, simulated create failure and recovery
+    {
+        unsigned oldGen = g_nav_generation;
+        int r1 = xc_browser_engine_rebuild_page(st, log);
+        int r2 = xc_browser_engine_rebuild_page(st, log);
+        bool repeat_ok = (r1 == 1 && r2 == 1 && g_page && !g_page_rebuilding);
+        unsigned curGen = g_nav_generation;
+        xc_queue_form_navigation_for_generation("GET", "https://stale.invalid/", "", oldGen);
+        bool stale_rejected = !g_pending_form_nav && curGen >= oldGen;
+        g_test_force_page_create_fail = true;
+        int rf = xc_browser_engine_rebuild_page(st, log);
+        g_test_force_page_create_fail = false;
+        bool fail_ok = (rf == 0 && !g_page && !g_page_rebuilding && g_nav_cancel == 1);
+        /* Tick-path recovery without forcing a tab reload, then a direct rebuild must also work. */
+        XcBrowserState* savedState = g_last_rebuild_state;
+        xc_webcore_log_fn savedLog = g_last_rebuild_log;
+        g_last_rebuild_state = nullptr;
+        g_last_rebuild_log = nullptr;
+        g_page_recovery_after_ms = xc_xnet_now_ms();
+        xc_browser_engine_tick();
+        bool tick_recover_ok = (g_page && !g_page_rebuilding && g_nav_cancel == 0);
+        g_last_rebuild_state = savedState;
+        g_last_rebuild_log = savedLog;
+        int rr = xc_browser_engine_rebuild_page(st, log);
+        bool recover_ok = (rr == 1 && g_page && !g_page_rebuilding && g_nav_cancel == 0);
+        bool safety_ok = repeat_ok && stale_rejected && fail_ok && tick_recover_ok && recover_ok;
+        if (!safety_ok) ++failures;
+        ::_snprintf(line, sizeof(line) - 1,
+            "test-rebuild-safety repeat=%d stale=%d fail=%d tick=%d recover=%d pass=%d\r\n",
+            repeat_ok ? 1 : 0, stale_rejected ? 1 : 0, fail_ok ? 1 : 0, tick_recover_ok ? 1 : 0, recover_ok ? 1 : 0, safety_ok ? 1 : 0);
+        line[sizeof(line) - 1] = 0;
+        if (log) log(line);
+    }
 
     // 1. Smart Omnibox tests (Google search vs direct URL)
     char u1[XC_URL_MAX], u2[XC_URL_MAX];

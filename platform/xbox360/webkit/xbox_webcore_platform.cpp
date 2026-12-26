@@ -887,6 +887,10 @@ public:
     void unregisterBlobURL(const URL& url, const std::optional<SecurityOriginData>& topOrigin) override
     {
         m_impl.unregisterBlobURL(url, topOrigin);
+        for (size_t i = m_trackedUrls.size(); i > 0; --i) {
+            if (m_trackedUrls[i - 1] == url)
+                m_trackedUrls.removeAt(i - 1);
+        }
     }
     void registerBlobURLHandle(const URL& url, const std::optional<SecurityOriginData>& topOrigin) override
     {
@@ -911,9 +915,15 @@ public:
         m_trackedUrls.clear();
     }
 
+    size_t count() const { return m_trackedUrls.size(); }
+
 private:
     void trackUrl(const URL& url)
     {
+        for (size_t i = m_trackedUrls.size(); i > 0; --i) {
+            if (m_trackedUrls[i - 1] == url)
+                m_trackedUrls.removeAt(i - 1);
+        }
         if (m_trackedUrls.size() >= 256) {
             m_impl.unregisterBlobURL(m_trackedUrls.first(), std::nullopt);
             m_trackedUrls.removeAt(0);
@@ -933,6 +943,11 @@ static XboxBlobRegistry& xboxBlobRegistrySingleton()
 extern "C" void xc_xbox_blob_registry_clear(void)
 {
     xboxBlobRegistrySingleton().clearAllBlobs();
+}
+
+extern "C" unsigned xc_xbox_blob_registry_count(void)
+{
+    return static_cast<unsigned>(xboxBlobRegistrySingleton().count());
 }
 
 static bool readBlobUrlBytes(const URL& url, Vector<uint8_t>& outBytes, String& outMime)
@@ -1225,6 +1240,11 @@ extern "C" void xc_subres_cache_clear(void)
         g_subresCache->shrinkToFit();
     }
     g_subresCacheBytes = 0;
+}
+
+extern "C" size_t xc_subres_cache_bytes(void)
+{
+    return g_subresCacheBytes;
 }
 
 static void storeSubresCache(const URL& url, int status, const String& mimeStr, const char* rawHeaders, const Vector<uint8_t>& bytes)

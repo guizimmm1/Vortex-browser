@@ -19,6 +19,8 @@ void xc_browser_engine_set_early_paint_cb(xc_early_paint_fn fn);
 
 /* Queue a JS <form> GET/POST submission or location redirect to execute on next engine tick */
 void xc_queue_form_navigation(const char* method, const char* url, const char* body);
+void xc_queue_form_navigation_for_generation(const char* method, const char* url, const char* body, unsigned generation);
+unsigned xc_browser_engine_nav_generation(void);
 
 /* Initialize WebCore single-Page browser engine (ICU, FreeType/Cairo, JSC, Page) */
 int xc_browser_engine_init(const void* ttf_bytes, unsigned ttf_size, xc_webcore_log_fn log);
@@ -73,6 +75,9 @@ void xc_browser_engine_sync_profile_paths(const XcBrowserState* st);
 
 /* Controlled Close All Tabs + MemoryCache eviction + full JSC GC + clean about:home */
 void xc_browser_engine_close_all_and_purge(XcBrowserState* st, xc_webcore_log_fn log);
+
+/* Safely tear down the current WebCore::Page, release its JSC VM/caches and create a fresh page. */
+int xc_browser_engine_rebuild_page(XcBrowserState* st, xc_webcore_log_fn log);
 
 /* Automatic low-memory trim (evicts MemoryCache + subres cache + full JSC GC when free RAM drops low) */
 void xc_browser_engine_low_memory_trim(void);

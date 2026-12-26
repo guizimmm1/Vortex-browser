@@ -455,7 +455,9 @@ static void execute_worker_cmd_body(const BrowserCmd* cmd)
         xc_tab_close(&g_state, idx);
         if (idx == prev_active || was_only) {
             InterlockedExchange(&g_loading, 1);
-            xc_browser_engine_load_active(&g_state, log_line);
+            int rebuildResult = xc_browser_engine_rebuild_page(&g_state, log_line);
+            if (rebuildResult == 1)
+                xc_browser_engine_load_active(&g_state, log_line);
         }
     } else if (c == CMD_TAB_SWITCH) {
         g_state.context_open = 0;

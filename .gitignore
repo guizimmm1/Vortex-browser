@@ -3,7 +3,11 @@
 /VelaBrowser-App/
 /artifacts/
 /xbox-test/
-/toolchain/
+# Ignore local toolchains and binaries, but track the Vortex Xbox SDK bridge sources.
+/toolchain/*
+!/toolchain/vortex-xbox-sdk/
+!/toolchain/vortex-xbox-sdk/**
+/toolchain/vortex-xbox-sdk/tools/__pycache__/
 /third_party/boringssl/
 /third_party/boringssl-upstream/
 /third_party/libcxx-upstream/

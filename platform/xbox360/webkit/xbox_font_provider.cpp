@@ -20,6 +20,7 @@
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Vector.h>
 #include <wtf/text/AtomString.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@ FT_Face g_defaultFtFace = nullptr;
 cairo_font_face_t* g_defaultCairoFace = nullptr;
 XboxSystemFont g_sysFonts[kMaxSystemFonts] = { };
 unsigned g_customFontsLoaded = 0;
+std::atomic<unsigned> g_customFontsAlive { 0 };
 int g_customFontDiag = 0;
 cairo_user_data_key_t kXboxCustomFontKey;
 
@@ -119,6 +121,7 @@ bool isEmojiCodePoint(uint32_t cp)
 struct XboxCustomFontBlob {
     FT_Face ftFace;
     unsigned char* bytes;
+    bool counted;
 };
 
 void destroyXboxCustomFontBlob(void* ptr)
@@ -126,6 +129,8 @@ void destroyXboxCustomFontBlob(void* ptr)
     auto* blob = static_cast<XboxCustomFontBlob*>(ptr);
     if (!blob)
         return;
+    if (blob->counted)
+        g_customFontsAlive.fetch_sub(1, std::memory_order_relaxed);
     if (blob->ftFace)
         FT_Done_Face(blob->ftFace);
     if (blob->bytes)
@@ -227,6 +232,11 @@ cairo_scaled_font_t* createScaledFontForFace(cairo_font_face_t* face, float size
 extern "C" unsigned xc_xbox_custom_font_count(void)
 {
     return g_customFontsLoaded;
+}
+
+extern "C" unsigned xc_xbox_custom_font_live_count(void)
+{
+    return g_customFontsAlive.load(std::memory_order_relaxed);
 }
 
 extern "C" int xc_xbox_custom_font_diag(void)
@@ -569,13 +579,14 @@ RefPtr<FontCustomPlatformData> FontCustomPlatformData::create(SharedBuffer& buff
         return nullptr;
     }
 
-    auto* blob = new XboxCustomFontBlob { ftFace, sfntBytes };
+    auto* blob = new XboxCustomFontBlob { ftFace, sfntBytes, false };
     if (cairo_font_face_set_user_data(custom->m_fontFace.get(), &kXboxCustomFontKey, blob, destroyXboxCustomFontBlob) != CAIRO_STATUS_SUCCESS) {
         g_customFontDiag = 43;
         destroyXboxCustomFontBlob(blob);
         return nullptr;
     }
-
+    blob->counted = true;
+    g_customFontsAlive.fetch_add(1, std::memory_order_relaxed);
     ++g_customFontsLoaded;
     g_customFontDiag = 99;
     return custom;

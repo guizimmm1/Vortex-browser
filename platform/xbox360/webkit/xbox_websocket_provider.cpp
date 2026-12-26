@@ -238,6 +238,19 @@ Ref<WebCore::SocketProvider> xc_create_xbox_socket_provider()
     return adoptRef(*new XboxSocketProvider());
 }
 
+extern "C" void xc_xbox_websocket_close_all_for_teardown(void)
+{
+    /* Disconnect first so queued RunLoop callbacks see a null client and cannot touch the old page. */
+    Vector<Ref<XboxWebSocketChannel>> snapshot;
+    snapshot.reserveInitialCapacity(activeChannels().size());
+    for (auto* ch : activeChannels()) {
+        if (ch)
+            snapshot.append(*ch);
+    }
+    for (auto& ch : snapshot)
+        ch->disconnect();
+}
+
 extern "C" void xc_websocket_pump_all(void)
 {
     /* Snapshot with Ref<> so JS onmessage/onclose mutating activeChannels() never causes UAF */

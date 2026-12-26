@@ -5,6 +5,7 @@ This guide provides the exact commands and engineering constraints required to r
 ---
 
 ## 0. Prerequisites & External Downloads (Clean Machine Setup)
+> Camada de compatibilidade experimental: veja `toolchain/vortex-xbox-sdk/README.md` e `docs/XBOX_SDK_BRIDGE.md`. Ela fornece headers declarativos opt-in e verificadores PPC32BE, mas não substitui as libs, o `link.exe` nem o `imagexex.exe` do XEDK.
 1. **Microsoft Xbox 360 SDK (XEDK — Full Installation):**
    - A full installation of the Xbox 360 SDK is required (headers, libraries, `cl.exe`, `link.exe`, `lib.exe`, and `imagexex.exe`). *(Not included or linked here due to proprietary licensing.)*
    - Set the `XEDK` environment variable to your SDK root (default: `C:\Program Files (x86)\Microsoft Xbox 360 SDK`).

@@ -45,7 +45,15 @@ static JSValueRef cbSubmitForm(JSContextRef ctx, JSObjectRef, JSObjectRef, size_
         auto m = jsValToStdString(ctx, argv[0]);
         auto u = jsValToStdString(ctx, argv[1]);
         auto b = (argc >= 3) ? jsValToStdString(ctx, argv[2]) : std::string();
-        xc_queue_form_navigation(m.c_str(), u.c_str(), b.c_str());
+        JSObjectRef global = JSContextGetGlobalObject(ctx);
+        JSStringRef key = JSStringCreateWithUTF8CString("__xcNavGen");
+        JSValueRef val = global ? JSObjectGetProperty(ctx, global, key, nullptr) : nullptr;
+        double gen = val ? JSValueToNumber(ctx, val, nullptr) : -1.0;
+        JSStringRelease(key);
+        if (gen >= 0.0)
+            xc_queue_form_navigation_for_generation(m.c_str(), u.c_str(), b.c_str(), static_cast<unsigned>(gen));
+        else
+            xc_queue_form_navigation(m.c_str(), u.c_str(), b.c_str());
     }
     return JSValueMakeUndefined(ctx);
 }
@@ -153,6 +161,12 @@ void xc_install_xbox_web_apis(WebCore::LocalFrame& frame)
     bindNativeFn(ctx, global, "__xcClipSet", cbClipSet);
     bindNativeFn(ctx, global, "__xcClipGet", cbClipGet);
     bindNativeFn(ctx, global, "__xcGamepadJson", cbGamepadJson);
+    {
+        JSStringRef genKey = JSStringCreateWithUTF8CString("__xcNavGen");
+        JSValueRef genVal = JSValueMakeNumber(ctx, static_cast<double>(xc_browser_engine_nav_generation()));
+        JSObjectSetProperty(ctx, global, genKey, genVal, kJSPropertyAttributeNone, nullptr);
+        JSStringRelease(genKey);
+    }
     static JSStringRef s_clipJs = nullptr;
     if (!s_clipJs)
         s_clipJs = JSStringCreateWithUTF8CString(kClipGamepadJs);
