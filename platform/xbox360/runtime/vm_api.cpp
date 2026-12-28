@@ -144,7 +144,11 @@ extern "C" __declspec(noinline) void xc_ppc_icbi_r3(const void* addr)
 {
     /* PowerPC ABI passes first argument of extern "C" noinline fn in r3;
      * emit icbi 0, r3 (0x7C001FAC) at entry, then sink addr so /O2 keeps r3 live. */
+#if defined(__clang__)
+    __asm__ volatile(".long 0x7C001FAC" ::: "memory"); /* icbi 0, r3 */
+#else
     __emit(0x7C001FAC);
+#endif
     g_icbi_sink = addr;
 }
 
@@ -156,13 +160,29 @@ extern "C" void xc_rt_vm_flush_icache(void* address, unsigned long size)
     uintptr_t start = reinterpret_cast<uintptr_t>(address) & ~static_cast<uintptr_t>(31u);
     uintptr_t end = reinterpret_cast<uintptr_t>(address) + size;
     for (uintptr_t p = start; p < end; p += 32u)
+#if defined(__clang__)
+        __builtin_ppc_dcbst(reinterpret_cast<void*>(p));
+#else
         __dcbst(0, reinterpret_cast<void*>(p));
+#endif
+#if defined(__clang__)
+    __builtin_ppc_sync();
+#else
     __sync();
+#endif
     for (uintptr_t p = start; p < end; p += 32u)
         xc_ppc_icbi_r3(reinterpret_cast<const void*>(p));
+#if defined(__clang__)
+    __builtin_ppc_sync();
+#else
     __sync();
+#endif
     /* isync: opcode=19, xo=150 -> 0x4C00012C */
+#if defined(__clang__)
+    __asm__ volatile(".long 0x4C00012C" ::: "memory"); /* isync */
+#else
     __emit(0x4C00012C);
+#endif
 }
 
 extern "C" unsigned long xc_rt_heap_compact(void)

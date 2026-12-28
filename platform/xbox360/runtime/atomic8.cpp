@@ -7,7 +7,12 @@
 #define XC_ATOMIC_FULL_BARRIER() MemoryBarrier()
 #else
 #include <xtl.h>
+#if defined(__clang__)
+/* OpenXeChain clang has no MSVC __sync name; this builtin emits a real sync. */
+#define XC_ATOMIC_FULL_BARRIER() __builtin_ppc_sync()
+#else
 #define XC_ATOMIC_FULL_BARRIER() __sync()
+#endif
 #endif
 #include <stdlib.h>
 #include <string.h>
